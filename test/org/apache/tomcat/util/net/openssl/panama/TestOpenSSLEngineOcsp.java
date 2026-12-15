@@ -27,7 +27,9 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -56,6 +58,10 @@ import org.apache.tomcat.util.net.TesterSupport;
  * able to tamper with, or replay, OCSP responses could have a revoked
  * certificate accepted.
  * <p>
+ * Also checks that the certificate is rejected when an OCSP response cannot be
+ * obtained or processed (CVE-2026-34500). Without this, an attacker able to
+ * block or corrupt the OCSP traffic could have a revoked certificate accepted.
+ * <p>
  * The test sources are compiled for Java 11 so all access to the FFM API and to
  * the FFM based classes is via reflection.
  */
@@ -63,6 +69,7 @@ public class TestOpenSSLEngineOcsp {
 
     // Constants from OpenSSL's x509_vfy.h and ocsp.h
     private static final int X509_V_OK = 0;
+    private static final int X509_V_ERR_UNABLE_TO_GET_CRL = 3;
     private static final int X509_V_ERR_APPLICATION_VERIFICATION = 50;
     private static final int X509_V_ERR_OCSP_RESP_INVALID = 96;
     private static final int X509_V_ERR_OCSP_SIGNATURE_FAILURE = 97;
@@ -72,7 +79,14 @@ public class TestOpenSSLEngineOcsp {
     private static final int V_OCSP_CERTSTATUS_REVOKED = 1;
     private static final int V_OCSP_CERTSTATUS_UNKNOWN = 2;
     private static final int OCSP_RESPONSE_STATUS_SUCCESSFUL = 0;
+    private static final int OCSP_RESPONSE_STATUS_MALFORMEDREQUEST = 1;
+    private static final int OCSP_RESPONSE_STATUS_INTERNALERROR = 2;
+    private static final int OCSP_RESPONSE_STATUS_TRYLATER = 3;
+    private static final int OCSP_RESPONSE_STATUS_UNAUTHORIZED = 6;
     private static final int MBSTRING_ASC = 0x1001;
+
+    // Larger than the maximum OCSP response size accepted by OpenSSLEngine
+    private static final int LARGE_RESPONSE_SIZE = 200 * 1024;
 
     private static final int DEFAULT_OCSP_TIMEOUT = 15000;
     private static final int SHORT_OCSP_TIMEOUT = 1000;
@@ -243,11 +257,26 @@ public class TestOpenSSLEngineOcsp {
             }
             respond(exchange, 500, new byte[0]);
         });
+        // Responders that do not provide a usable response
+        ocspResponder.createContext("/error", exchange -> respond(exchange, 500, new byte[0]));
+        ocspResponder.createContext("/invalid", exchange -> respond(exchange, 200,
+                "This is not an OCSP response".getBytes(StandardCharsets.ISO_8859_1)));
+        ocspResponder.createContext("/large", exchange -> respond(exchange, 200, new byte[LARGE_RESPONSE_SIZE]));
+        ocspResponder.createContext("/malformed-request", exchange -> respond(exchange, 200,
+                createOcspErrorResponse(OCSP_RESPONSE_STATUS_MALFORMEDREQUEST)));
+        ocspResponder.createContext("/internal-error", exchange -> respond(exchange, 200,
+                createOcspErrorResponse(OCSP_RESPONSE_STATUS_INTERNALERROR)));
+        ocspResponder.createContext("/try-later", exchange -> respond(exchange, 200,
+                createOcspErrorResponse(OCSP_RESPONSE_STATUS_TRYLATER)));
+        ocspResponder.createContext("/unauthorized", exchange -> respond(exchange, 200,
+                createOcspErrorResponse(OCSP_RESPONSE_STATUS_UNAUTHORIZED)));
         // Valid responses
         ocspResponder.createContext("/good", exchange -> respondOcsp(exchange,
                 new ResponseSpec(V_OCSP_CERTSTATUS_GOOD, caCert, caKey)));
         ocspResponder.createContext("/revoked", exchange -> respondOcsp(exchange,
                 new ResponseSpec(V_OCSP_CERTSTATUS_REVOKED, caCert, caKey)));
+        ocspResponder.createContext("/unknown", exchange -> respondOcsp(exchange,
+                new ResponseSpec(V_OCSP_CERTSTATUS_UNKNOWN, caCert, caKey)));
         // Forged, replayed and stale responses
         ocspResponder.createContext("/signed-by-rogue-ca", exchange -> respondOcsp(exchange,
                 new ResponseSpec(V_OCSP_CERTSTATUS_GOOD, rogueCaCert, rogueCaKey)));
@@ -351,9 +380,80 @@ public class TestOpenSSLEngineOcsp {
         long start = System.nanoTime();
         Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN, processOCSPRequest(responderUrl("/slow"), issuer, leaf));
         long durationMillis = (System.nanoTime() - start) / 1000000;
-        Assert.assertEquals(X509_V_ERR_APPLICATION_VERIFICATION, getError());
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
         Assert.assertTrue("The OCSP request took [" + durationMillis + "] ms and did not time out",
                 durationMillis < SLOW_RESPONDER_DELAY - 2000);
+        Assert.assertEquals("Client certificate accepted although the OCSP request timed out", 0, verify());
+    }
+
+
+    @Test
+    public void testResponderHttpError() throws Throwable {
+        doTestOcspFailure(responderUrl("/error"), X509_V_ERR_UNABLE_TO_GET_CRL);
+    }
+
+
+    @Test
+    public void testResponderUnavailable() throws Throwable {
+        int port;
+        try (ServerSocket s = new ServerSocket()) {
+            s.bind(new InetSocketAddress(HOST, 0));
+            port = s.getLocalPort();
+        }
+        // Nothing is listening on the port anymore
+        doTestOcspFailure(new URL("http://" + HOST + ":" + port + "/"), X509_V_ERR_UNABLE_TO_GET_CRL);
+    }
+
+
+    @Test
+    public void testResponderInvalidResponse() throws Throwable {
+        doTestOcspFailure(responderUrl("/invalid"), X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponderResponseTooLarge() throws Throwable {
+        doTestOcspFailure(responderUrl("/large"), X509_V_ERR_OCSP_RESP_INVALID);
+    }
+
+
+    @Test
+    public void testResponderMalformedRequest() throws Throwable {
+        doTestOcspFailure(responderUrl("/malformed-request"), X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponderInternalError() throws Throwable {
+        doTestOcspFailure(responderUrl("/internal-error"), X509_V_ERR_UNABLE_TO_GET_CRL);
+    }
+
+
+    @Test
+    public void testResponderTryLater() throws Throwable {
+        doTestOcspFailure(responderUrl("/try-later"), X509_V_ERR_UNABLE_TO_GET_CRL);
+    }
+
+
+    @Test
+    public void testResponderUnauthorized() throws Throwable {
+        doTestOcspFailure(responderUrl("/unauthorized"), X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseUnknown() throws Throwable {
+        // A valid response from a trusted responder that does not know the certificate
+        doTestOcspFailure(responderUrl("/unknown"), X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testNoOcspCheck() throws Throwable {
+        // Control: the verification is not rejected because of OCSP when OCSP is disabled
+        createVerificationContext(true, DEFAULT_OCSP_TIMEOUT, null);
+        call("X509_STORE_CTX_set_error", x509ctx, Integer.valueOf(X509_V_ERR_UNABLE_TO_GET_CRL));
+        Assert.assertEquals(1, verify());
     }
 
 
@@ -429,19 +529,25 @@ public class TestOpenSSLEngineOcsp {
 
 
     private void doTestSignedOcspFailure(String path, int expectedError) throws Throwable {
+        doTestOcspFailure(responderUrl(path), expectedError);
+    }
+
+
+    private void doTestOcspFailure(URL url, int expectedError) throws Throwable {
         createSignedResponseVerificationContext();
 
-        Assert.assertEquals("OCSP response from [" + path + "] was accepted", V_OCSP_CERTSTATUS_UNKNOWN,
-                processOCSPRequest(responderUrl(path), caCert, ocspLeafCert));
+        Assert.assertEquals("OCSP response from [" + url + "] was accepted", V_OCSP_CERTSTATUS_UNKNOWN,
+                processOCSPRequest(url, caCert, ocspLeafCert));
         Assert.assertEquals(expectedError, getError());
 
         /*
          * The verification context has no current certificate so the OCSP
-         * processing in the callback returns V_OCSP_CERTSTATUS_UNKNOWN and
-         * leaves the error set by processOCSPRequest() above unchanged. The
-         * certificate must be rejected.
+         * processing in the callback is not able to obtain an OCSP response
+         * either and returns V_OCSP_CERTSTATUS_UNKNOWN. This is the state the
+         * callback sees after a failed OCSP check. The certificate must be
+         * rejected.
          */
-        Assert.assertEquals("Client certificate accepted although the OCSP response was not valid", 0, verify());
+        Assert.assertEquals("Client certificate accepted although the OCSP check failed", 0, verify());
     }
 
 
@@ -549,6 +655,16 @@ public class TestOpenSSLEngineOcsp {
             return;
         }
         respond(exchange, 200, response);
+    }
+
+
+    /*
+     * Creates a DER encoded OCSP response with the provided (unsuccessful)
+     * response status and no response bytes:
+     * OCSPResponse ::= SEQUENCE { responseStatus ENUMERATED }
+     */
+    private static byte[] createOcspErrorResponse(int responseStatus) {
+        return new byte[] { 0x30, 0x03, 0x0a, 0x01, (byte) responseStatus };
     }
 
 
